@@ -46,8 +46,18 @@ input{accent-color:var(--accent);width:60%}
 p.note{margin:8px auto;opacity:1}p:empty{display:none}
 #share{width:100%;font-weight:600;color:var(--accent)}#share.on{color:white}
 @media(max-width:820px){main{display:block}aside{margin-top:12px}body{padding:10px}article{padding:10px}header .hint{display:none}}
+#cast{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;max-height:235px;overflow:auto;margin-top:10px}
+#cast button{padding:5px;border:2px solid transparent;background:#9773b314}
+#cast [aria-pressed=true]{border-color:var(--accent);background:#9773b330}
+#cast img{display:block;width:100%;height:65px;object-fit:contain}
+#cast span{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:13px}
+.add{background:#7440a1;color:white;justify-content:center}
+#editor{padding:0;margin:0;border:none}
+#nickname{font:inherit;padding:8px;border:1px solid #9879ad60;border-radius:8px;width:76%}
+.faceRow{display:flex;gap:5px;align-items:center}.faceRow label{flex:1;margin:4px 0}
+#remove{font-size:13px;margin:8px 0}
 </style>
-<header><h1>V Studio <small>v0.3.0</small></h1><span class="hint">画像・音声・録画はこの端末内で処理します</span>
+<header><h1>V Studio <small>v0.4.0</small></h1><span class="hint">画像・音声・録画はこの端末内で処理します</span>
 <select id="ratio" aria-label="動画の形"><option value="800,800">正方形 1:1</option><option value="1280,720">横長 16:9</option><option value="720,1280">縦長 9:16</option></select></header>
 <main><article>
 
@@ -66,9 +76,16 @@ p.note{margin:8px auto;opacity:1}p:empty{display:none}
 <button id="share">＋ ゲーム画面を共有</button>
 <p class="hint" id="info" role="status"></p>
 <details open><summary>キャラクター</summary>
-<p class="hint">通常の絵が1枚あれば、声に合わせて弾みます。透過PNGがおすすめです。</p>
+<div id="cast" role="group" aria-label="キャラクターを選ぶ"></div>
+<label class="pick add">＋ キャラクターを追加<input type="file" id="add" accept="image/png,image/jpeg,image/webp"></label>
+<p class="hint">絵を1枚選んで追加。録画中も上の絵を押すと交代できます。</p>
+<fieldset id="editor" hidden>
+<label>名前<input type="text" id="nickname" maxlength="24"></label>
+<details><summary>絵と表情を編集</summary>
+<p class="hint">口開けと目閉じは任意です。通常の絵と同じ位置に顔を描いてください。</p>
 <div id="slots"></div>
-<button id="reset">デモのしーちゃんに戻す</button>
+<button id="remove">このキャラクターを削除</button>
+</details></fieldset>
 <p class="hint" id="notice" role="status">画像と設定はこのブラウザに保存します。</p>
 </details>
 <details id="layout"><summary>位置と大きさ</summary>
@@ -236,24 +253,71 @@ $('left').onclick=()=>{place(36,0);remember()};
 $('right').onclick=()=>{place(36,100);remember()};
 $('center').onclick=()=>{place(85,50,50);remember()};
 
+let cast=[], active='demo', revision=0, busy=false, writable=false;
+const current=()=>cast.find(c=>c.id===active);
+function lockArt(value){
+  busy=value;
+  $('editor').disabled=value;
+  $('add').disabled=value;
+  for(const button of $('cast').children)button.disabled=value;
+}
 function renderSlots(){
+  const person=current();
   for(const key of keys){
     I[key]=custom[key]||custom.open||original[key];
     rows[key].querySelector('img').src=I[key].src;
-    rows[key].querySelector('input').disabled=key!=='open'&&!custom.open;
+    if(key!=='open')rows[key].querySelector('button').hidden=!custom[key];
   }
-  smB.disabled=!!custom.open&&!custom.blink;
+  smB.disabled=!!person&&!custom.blink;
   smileOn=false;
   smB.classList.remove('on');
+  $('editor').hidden=!person;
+  $('nickname').value=person?.name||'';
+  const list=$('cast');
+  const focused=document.activeElement?.parentElement===list;
+  list.replaceChildren();
+  for(const c of [{id:'demo',name:'しーちゃん',open:original.open.src},...cast]){
+    const b=document.createElement('button');
+    b.setAttribute('aria-pressed',String(active===c.id));
+    b.title=c.name;
+    const img=new Image();
+    img.alt='';
+    img.src=c.thumb||c.open;
+    const name=document.createElement('span');
+    name.textContent=c.name;
+    b.append(img,name);
+    b.onclick=()=>switchTo(c.id);
+    list.append(b);
+    if(focused&&active===c.id)b.focus({preventScroll:true});
+  }
 }
-function persist(){
-  renderSlots();
-  const warning=()=>notice.textContent='画像は今回のみ使えます。ブラウザへの保存に失敗しました。';
+function persist(redraw=true){
+  if(redraw)renderSlots();
+  const warning=()=>notice.textContent='変更はこの画面のみ有効です。ブラウザに保存できませんでした。';
+  if(!writable)return warning();
   try{
     const tx=db.transaction('images','readwrite');
-    tx.objectStore('images').put(Object.fromEntries(Object.entries(custom).map(([k,v])=>[k,v.src])),'current');
-    tx.oncomplete=()=>notice.textContent='このブラウザに保存しました。';
-    tx.onabort=warning;
+    const store=tx.objectStore('images');
+    const check=store.get('castVersion');
+    let conflict=false;
+    check.onsuccess=()=>{
+      if((check.result||0)!==revision){
+        conflict=true;
+        tx.abort();
+        return;
+      }
+      store.put({cast,active},'cast');
+      store.put(revision+1,'castVersion');
+      store.delete('current');
+    };
+    tx.oncomplete=()=>{
+      revision++;
+      notice.textContent='このブラウザに保存しました。';
+    };
+    tx.onabort=()=>{
+      if(conflict)notice.textContent='別のタブで変更されました。録画を保存後、再読み込みしてください。';
+      else warning();
+    };
   }catch{warning()}
 }
 function decode(url){
@@ -261,62 +325,118 @@ function decode(url){
   img.src=url;
   return img.decode().then(()=>img);
 }
-async function importArt(key,file){
-  if(file.size>20*1024*1024)throw Error();
-  const url=URL.createObjectURL(file);
+async function loadFaces(person){
+  const faces={};
+  if(person){
+    for(const key of keys)if(person[key])faces[key]=await decode(person[key]);
+    if(!faces.open)throw Error();
+  }
+  return faces;
+}
+async function switchTo(id){
+  if(busy||active===id)return;
+  lockArt(true);
   try{
-    const img=await decode(url);
-    const tmp=document.createElement('canvas');
-    const scale=Math.min(1,1600/Math.max(img.width,img.height));
-    tmp.width=Math.max(1,Math.round(img.width*scale));
-    tmp.height=Math.max(1,Math.round(img.height*scale));
-    tmp.getContext('2d').drawImage(img,0,0,tmp.width,tmp.height);
-    const art=await decode(tmp.toDataURL());
-    custom[key]=art;
+    custom=await loadFaces(cast.find(c=>c.id===id));
+    active=id;
     persist();
-  }finally{URL.revokeObjectURL(url)}
+  }catch{notice.textContent='このキャラクターの画像を読み込めませんでした。'}
+  finally{lockArt(false)}
 }
-const labels={open:'通常の絵を選ぶ',talk:'口開け（任意）',blink:'目閉じ・笑顔（任意）'};
-function lockArt(busy){
-  $('reset').disabled=busy;
-  for(const key of keys)rows[key].querySelector('input').disabled=busy||(key!=='open'&&!custom.open);
+function scaled(img,max){
+  const tmp=document.createElement('canvas');
+  const scale=Math.min(1,max/Math.max(img.width,img.height));
+  tmp.width=Math.max(1,Math.round(img.width*scale));
+  tmp.height=Math.max(1,Math.round(img.height*scale));
+  tmp.getContext('2d').drawImage(img,0,0,tmp.width,tmp.height);
+  return tmp.toDataURL();
 }
-for(const key of keys){
-  const row=rows[key]=document.createElement('label');
-  row.className='pick';
-  row.innerHTML='<img alt="">'+labels[key]+' ＋<input type="file" accept="image/png,image/jpeg,image/webp">';
-  $('slots').append(row);
-  row.querySelector('input').onchange=async e=>{
-    const file=e.target.files[0];
-    if(!file)return;
+function bindFile(input,key){
+  input.onchange=async()=>{
+    const file=input.files[0];
+    if(!file||busy)return;
     lockArt(true);
-    try{await importArt(key,file)}
-    catch{notice.textContent='読み込めません。20MB以下のPNG・JPEG・WebPを選んでください。'}
-    finally{lockArt(false);e.target.value=''}
+    const url=URL.createObjectURL(file);
+    try{
+      if(file.size>20*1024*1024||!['image/png','image/jpeg','image/webp'].includes(file.type))throw Error();
+      const img=await decode(url);
+      const art=await decode(scaled(img,1600));
+      const thumb=key==='open'?scaled(img,112):null;
+      if(input===$('add')){
+        active=crypto.randomUUID();
+        cast.push({id:active,name:file.name.replace(/\.[^.]+$/,'').slice(0,24)||'新しいキャラ'});
+        custom={};
+      }
+      if(thumb)current().thumb=thumb;
+      current()[key]=art.src;
+      custom[key]=art;
+      persist();
+    }catch{notice.textContent='読み込めません。20MB以下のPNG・JPEG・WebPを選んでください。'}
+    finally{URL.revokeObjectURL(url);input.value='';lockArt(false)}
   };
 }
-$('reset').onclick=()=>{custom={};persist()};
+bindFile($('add'),'open');
+const labels={open:'通常の絵を変更',talk:'口開け',blink:'目閉じ・笑顔'};
+for(const key of keys){
+  const row=rows[key]=document.createElement('div');
+  row.className='faceRow';
+  row.innerHTML='<label class="pick"><img alt="">'+labels[key]+' ＋<input type="file" accept="image/png,image/jpeg,image/webp"></label>';
+  $('slots').append(row);
+  bindFile(row.querySelector('input'),key);
+  if(key!=='open'){
+    const remove=document.createElement('button');
+    remove.textContent='外す';
+    remove.setAttribute('aria-label',labels[key]+'を外す');
+    remove.onclick=()=>{delete custom[key];delete current()[key];persist()};
+    row.append(remove);
+  }
+}
+$('nickname').onchange=e=>{
+  current().name=e.target.value.trim()||current().name;
+  const b=$('cast').querySelector('[aria-pressed=true]');
+  b.title=b.lastChild.textContent=e.target.value=current().name;
+  persist(false);
+};
+$('remove').onclick=()=>{
+  if(!confirm('「'+current().name+'」とその表情をこのブラウザから削除しますか？'))return;
+  cast=cast.filter(c=>c.id!==active);
+  active='demo';
+  custom={};
+  persist();
+};
 async function restore(){
   renderSlots();
   lockArt(true);
   try{
-    const saved=await new Promise((resolve,reject)=>{
+    db=await new Promise((resolve,reject)=>{
       const req=indexedDB.open('vstudio',1);
       req.onupgradeneeded=()=>req.result.createObjectStore('images');
       req.onerror=req.onblocked=reject;
-      req.onsuccess=()=>{
-        db=req.result;
-        const read=db.transaction('images').objectStore('images').get('current');
-        read.onerror=reject;
-        read.onsuccess=()=>resolve(read.result||{});
-      };
+      req.onsuccess=()=>resolve(req.result);
     });
-    for(const key of keys) if(saved[key]) custom[key]=await decode(saved[key]);
-    renderSlots();
-  }catch{notice.textContent='保存画像を復元できませんでした。'}
-  finally{lockArt(false)}
+    const store=db.transaction('images').objectStore('images');
+    const [saved,legacy,version]=await Promise.all(['cast','current','castVersion'].map(key=>new Promise((resolve,reject)=>{
+      const read=store.get(key);
+      read.onerror=reject;
+      read.onsuccess=()=>resolve(read.result);
+    })));
+    revision=version||0;
+    if(saved){
+      cast=saved.cast;
+      active=saved.active;
+    }else if(legacy?.open){
+      active='legacy';
+      cast=[{...legacy,id:active,name:'登録済みのキャラ'}];
+    }
+    writable=true;
+    custom=await loadFaces(current());
+  }catch{
+    active='demo';
+    notice.textContent='保存画像を復元できませんでした。';
+  }finally{renderSlots();lockArt(false)}
 }
 restore();
+
 
 const guide='ゲームのタブやウィンドウを選びます。音も入れるには共有時に音声をオンにしてください。';
 info.textContent=guide;
